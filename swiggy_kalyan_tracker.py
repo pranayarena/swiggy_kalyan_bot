@@ -10,7 +10,7 @@ How people use the bot:
   /list       -> PINs this chat tracks
   /remove PIN or /remove all
 It checks only PINs the user submits or PINs resolved from a city they request.
-Tracking subscriptions are cleared on restart; users submit their PINs or city again.
+Subscriptions and last results are saved so tracking resumes after a service restart.
 
 Admin only: /status (health, pincodes watched, request speed).
 
@@ -411,6 +411,7 @@ SUBS = {}      # chat id (str) -> [pincode, ...]
 STATE = {}     # pincode -> {SKU ID: {name, sku, price}}
 META = {}      # pincode -> {"addr": str, "ok": ts, "error": str}
 WAITING = {}   # pincode -> chats waiting for their first full listing
+WAITING_ALERTED = set()  # (pincode, chat id) already told about a temporary lookup failure
 QUEUE = queue.Queue()
 SESS = {}      # pincode -> City (kept between rounds)
 LAST = {"round": 0.0}
@@ -420,9 +421,11 @@ def save_data():
     if DRY:
         return
     with LOCK:
-        # Subscriptions are deliberately session-only: restarting the service must
-        # never resume polling locations selected in an earlier run.
-        blob = {"state": STATE, "addr": {p: m.get("addr", "") for p, m in META.items()}}
+        blob = {
+            "state": STATE,
+            "addr": {p: m.get("addr", "") for p, m in META.items()},
+            "subs": {str(chat): list(dict.fromkeys(pins)) for chat, pins in SUBS.items() if pins},
+        }
     try:
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -458,7 +461,21 @@ def load_data():
         STATE[str(pin)] = normalized
     for p, a in blob.get("addr", {}).items():
         META[p] = {"addr": a, "ok": None, "error": ""}
-    # Rewrite legacy state without saved subscriptions so they cannot resume later.
+    # Restore only valid six-digit PINs. Older data files have no subscriptions;
+    # they remain compatible and simply start with no active chats.
+    saved_subs = blob.get("subs", {})
+    if isinstance(saved_subs, dict):
+        for chat, pins in saved_subs.items():
+            if not isinstance(pins, list):
+                continue
+            valid = list(dict.fromkeys(str(pin) for pin in pins if re.fullmatch(r"\d{6}", str(pin))))
+            if valid:
+                SUBS[str(chat)] = valid
+        for chat, pins in SUBS.items():
+            for pin in pins:
+                if pin not in STATE:
+                    WAITING.setdefault(pin, set()).add(chat)
+    # Rewrite into the current format after loading/migrating.
     save_data()
 
 
@@ -470,6 +487,11 @@ def watched():
 def drop_chat(chat):
     with LOCK:
         SUBS.pop(chat, None)
+        for pin, chats in list(WAITING.items()):
+            chats.discard(chat)
+            if not chats:
+                WAITING.pop(pin, None)
+        WAITING_ALERTED.difference_update({pair for pair in WAITING_ALERTED if pair[1] == chat})
     save_data()
 
 
@@ -608,14 +630,9 @@ def process_pin(pin):
     """Check one PIN; send a full first result, then only price, new-stock, or restock changes."""
     sess = SESS.get(pin) or SESS.setdefault(pin, City(pin))
     try:
-        for attempt in (1, 2):
-            try:
-                doc = sess.search()
-                break
-            except Blocked as e:
-                if not (e.limited and attempt == 1):
-                    raise
-                time.sleep(5 * PACER.scale)  # 429: cool off once, then try the same pincode again
+        # Do not immediately repeat a request Instamart has already rate-limited.
+        # The tracked PIN will be retried on the next paced round.
+        doc = sess.search()
     except NoPlace:
         with LOCK:
             chats = [c for c, pins in SUBS.items() if pin in pins and pin not in STATE]
@@ -631,6 +648,13 @@ def process_pin(pin):
         msg = str(e) if isinstance(e, Blocked) else f"{type(e).__name__}: {e}"
         META.setdefault(pin, {})["error"] = msg
         log(f"{pin}: failed ({msg})")
+        with LOCK:
+            chats = list(WAITING.get(pin, set()))
+            notify = [c for c in chats if (pin, c) not in WAITING_ALERTED]
+            WAITING_ALERTED.update((pin, c) for c in notify)
+        for chat in notify:
+            send(chat, "⚠️ Swiggy Instamart is temporarily limiting this search. "
+                 "I’ll retry automatically and send the results when it responds.")
         return []
     current = parse_items(doc)
     with LOCK:
@@ -638,6 +662,7 @@ def process_pin(pin):
         first = pin not in STATE
         lines = compare(STATE.setdefault(pin, {}), current)
         waiting = WAITING.pop(pin, set())
+        WAITING_ALERTED.difference_update((pin, c) for c in waiting)
     log(f"{pin}: {place_name(sess.address)} · {len(current)} matching SKU(s) · store {first_pod(doc) or '?'}"
         + (f" · {len(lines)} change(s)" if lines else ""))
     if waiting or DRY:
@@ -682,6 +707,9 @@ def tracker_loop():
         try:
             try:
                 lookup_now(QUEUE.get(timeout=2))
+                # A priority lookup should not be followed by an accidental
+                # second full round immediately after startup/idle.
+                next_round = max(next_round, time.time() + INTERVAL * PACER.scale * random.uniform(0.95, 1.05))
                 continue
             except queue.Empty:
                 pass
@@ -715,6 +743,7 @@ def unsubscribe_pins(chat_id, pins=None):
         gone = list(mine) if pins is None else [pin for pin in pins if pin in mine]
         for pin in gone:
             mine.remove(pin)
+            WAITING_ALERTED.discard((pin, chat_id))
             pending = WAITING.get(pin)
             if pending:
                 pending.discard(chat_id)
@@ -735,8 +764,11 @@ def add_pins(chat_id, pins, admin):
                 if pin in STATE:
                     ready.append(pin)
                 else:
-                    WAITING.setdefault(pin, set()).add(chat_id)
-                    QUEUE.put(pin)
+                    waiters = WAITING.setdefault(pin, set())
+                    enqueue = not waiters
+                    waiters.add(chat_id)
+                    if enqueue:
+                        QUEUE.put(pin)
                     waiting.append(pin)
             elif len(mine) >= MAX_PER_CHAT and not admin:
                 rejected.append(pin)
@@ -747,8 +779,11 @@ def add_pins(chat_id, pins, admin):
                 if pin in STATE:
                     ready.append(pin)
                 else:
-                    WAITING.setdefault(pin, set()).add(chat_id)
-                    QUEUE.put(pin)
+                    waiters = WAITING.setdefault(pin, set())
+                    enqueue = not waiters
+                    waiters.add(chat_id)
+                    if enqueue:
+                        QUEUE.put(pin)
                     added.append(pin)
     if added or waiting:
         pending = list(dict.fromkeys(added + waiting))
@@ -931,7 +966,8 @@ def main():
     if not TOKEN:
         sys.exit("Set TELEGRAM_BOT_TOKEN first (in .env next to this script).")
     load_data()
-    log(f"Started Swiggy tracker. No PINs are active until a user requests them. Round every {INTERVAL}s, "
+    log(f"Started Swiggy tracker. Resumed {len(watched())} PIN(s) for {len(SUBS)} chat(s). "
+        f"Round every {INTERVAL}s, "
         f"{BASE_GAP}s between calls (auto-slows on 429). Plain HTTP, no browser. Data: {STATE_FILE}")
     threading.Thread(target=tracker_loop, daemon=True).start()
     if os.environ.get("ENABLE_COMMANDS", "1") != "0":
