@@ -23,7 +23,8 @@ Env vars (or a .env file next to this script):
   ALLOWED_CHAT_IDS     optional: comma list of chat ids allowed to use the bot. Empty = everybody
   MAX_PINS_PER_CHAT    default 20 (admins unlimited; supports two city selections)
   MAX_TOTAL_PINS       default 40: all pincodes together, protects against Instamart rate limits
-  CHECK_INTERVAL_SEC   seconds between rounds over all tracked pincodes, default 120, minimum 30
+  CHECK_INTERVAL_SEC   seconds between rounds over all tracked pincodes, default and minimum 1800 (Swiggy blocks faster)
+  OFFERS_URL           coupon list made by update_offers.py, default offers.json in the GitHub repo
   REQUEST_GAP_SEC      pause between single Instamart calls, default 1.5, minimum 1 (auto-slows on 429)
   SEARCH_QUERY         default "kalyan gold coin"
   TRACK_WORDS          comma list, ALL must appear in item name+brand. default "kalyan,gold coin"
@@ -89,7 +90,12 @@ QUERY = os.environ.get("SEARCH_QUERY", "kalyan gold coin")
 WORDS = [w.strip().lower() for w in os.environ.get("TRACK_WORDS", "kalyan,gold coin").split(",") if w.strip()]
 STATE_FILE = os.environ.get("STATE_FILE", os.path.join(HERE, "kalyan_tracker_data.json"))
 BUILD = os.environ.get("X_BUILD_VERSION", "2.392.0").strip()
-INTERVAL = env_num("CHECK_INTERVAL_SEC", 120, 30)
+INTERVAL = env_num("CHECK_INTERVAL_SEC", 1800, 1800)
+OFFERS_URL = os.environ.get(
+    "OFFERS_URL", "https://raw.githubusercontent.com/pranayarena/swiggy_kalyan_bot/main/offers.json").strip()
+BLOCK_PAUSE = 3 * 3600       # after Swiggy refuses: no requests for 3 h, doubling up to 12 h
+BLOCK_PAUSE_MAX = 12 * 3600
+OUTAGE_NOTICE = 6 * 3600     # tell users only when nothing worked for this long
 BASE_GAP = env_num("REQUEST_GAP_SEC", 1.5, 1.0, float)
 MAX_PER_CHAT = env_num("MAX_PINS_PER_CHAT", 20, 1)
 MAX_TOTAL = env_num("MAX_TOTAL_PINS", 40, 1)
@@ -208,7 +214,7 @@ class Pacer:
         old, self.scale = self.scale, min(self.scale * 2, MAX_SCALE)
         if self.scale != old:
             log(f"429 too many requests -> slowing down: {BASE_GAP * self.scale:.1f}s between calls, "
-                f"{INTERVAL * self.scale:.0f}s between rounds")
+                f"{INTERVAL * min(self.scale, 4):.0f}s between rounds")
 
     def ok(self):
         old, self.scale = self.scale, max(1.0, self.scale * 0.92)
@@ -217,6 +223,29 @@ class Pacer:
 
 
 PACER = Pacer()
+
+
+class Health:
+    """Stops all requests for hours after Swiggy refuses, and remembers when a check last worked."""
+
+    def __init__(self):
+        self.last_ok, self.until, self.pause, self.told = 0.0, 0.0, 0, False
+
+    def paused(self):
+        return time.time() < self.until
+
+    def refused(self, why):
+        if self.paused():
+            return
+        self.pause = min(self.pause * 2 or BLOCK_PAUSE, BLOCK_PAUSE_MAX)
+        self.until = time.time() + self.pause
+        log(f"Swiggy refused ({why}). No requests for {self.pause // 3600} h.")
+
+    def worked(self):
+        self.last_ok, self.until, self.pause = time.time(), 0.0, 0
+
+
+HEALTH = Health()
 
 
 class NoPlace(Exception):
@@ -400,9 +429,91 @@ def parse_items(doc):
             stock = bool(it.get("inStock")) and bool((var.get("inventory") or {}).get("inStock", True))
             found[sku] = {
                 "name": full, "sku": sku, "product_id": str(product_id),
-                "price": offer, "in_stock": stock,
+                "price": offer, "in_stock": stock, **price_offer(price, offer),
             }
     return found
+
+
+def price_offer(price, offer):
+    """Discounts Swiggy puts on the item itself: MRP, its "46% OFF" label, and a lower sale price if there is one."""
+    def units(key):
+        v = price.get(key)
+        return to_int(v.get("units")) if isinstance(v, dict) else None
+    lower = [v for v in (units("salePrice"), units("maxSaverPrice")) if v and v < offer]
+    label = (price.get("offerApplied") or {}).get("listingDescription") or ""
+    return {"mrp": units("mrp") or 0, "label": str(label)[:60], "special": min(lower) if lower else 0}
+
+
+# ---------- coupons (offers.json on GitHub, made by update_offers.py from Swiggy's coupon page) ----------
+OFFERS = {"checked": "", "offers": [], "read": 0.0}
+
+
+def load_offers():
+    """Read the coupon list at most once an hour. On any problem the last good list stays."""
+    if time.time() - OFFERS["read"] < 3600:
+        return
+    OFFERS["read"] = time.time()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(OFFERS_URL, headers={"User-Agent": UA}), timeout=15) as resp:
+            doc = json.loads(resp.read().decode())
+        offers = [o for o in doc["offers"] if isinstance(o, dict) and o.get("code")]
+        OFFERS.update(checked=str(doc.get("checked", "")), offers=offers)
+        log(f"Coupons: {len(offers)} known, {sum(bool(o.get('works_on_gold')) for o in offers)} work on gold coins")
+    except Exception as e:  # noqa: BLE001
+        log(f"Could not read the coupon list ({type(e).__name__}). Keeping the last one.")
+
+
+def coupon_value(offer, price):
+    """Rupees off for this price, 0 if the coupon does not apply to gold or the amount is not certain."""
+    if not offer.get("works_on_gold") or price < (offer.get("min") or 0):
+        return 0
+    off = offer.get("flat") or int(price * (offer.get("pct") or 0) / 100)
+    if offer.get("max"):
+        off = min(off, offer["max"])
+    return max(0, min(off, price))
+
+
+def best_coupon(price):
+    best = max(OFFERS["offers"], key=lambda o: coupon_value(o, price), default=None)
+    value = coupon_value(best, price) if best else 0
+    return (best, value) if value else (None, 0)
+
+
+def grams(name):
+    m = re.search(r"\(([\d.]+)\s*g\)", name)
+    return float(m.group(1)) if m else 0.0
+
+
+def price_details(item):
+    """Second line of a coin: lowest price after offers, price per gram, MRP."""
+    pay = item.get("special") or item["price"]
+    parts = []
+    if item.get("special"):
+        parts.append(f"sale price <b>{inr(pay)}</b>")
+    coupon, off = best_coupon(pay)
+    if coupon:
+        pay -= off
+        word = "after cashback" if coupon.get("kind") == "cashback" else "after coupon"
+        parts.append(f"<b>{inr(pay)}</b> {word} {esc(coupon['code'])} ({esc(coupon.get('title', ''))})")
+    weight = grams(item.get("name", ""))
+    if weight:
+        parts.append(f"{inr(round(pay / weight))}/g")
+    if item.get("mrp", 0) > item["price"]:
+        parts.append(f"MRP {inr(item['mrp'])}" + (f", {esc(item['label'])}" if item.get("label") else ""))
+    return "      " + " · ".join(parts) if parts else ""
+
+
+def coupon_line():
+    if not OFFERS["offers"]:
+        return ""
+    try:
+        day = datetime.fromisoformat(OFFERS["checked"]).strftime("%d %b")
+    except ValueError:
+        day = "unknown date"
+    good = sum(bool(o.get("works_on_gold")) for o in OFFERS["offers"])
+    if good:
+        return f"🏷 {good} coupon(s) work on gold coins (checked {day})"
+    return f"🏷 Bank coupons don't apply to gold coins (checked {day})"
 
 
 # ---------- helpers, data ----------
@@ -425,6 +536,8 @@ def save_data():
             "state": STATE,
             "addr": {p: m.get("addr", "") for p, m in META.items()},
             "subs": {str(chat): list(dict.fromkeys(pins)) for chat, pins in SUBS.items() if pins},
+            "checked": {p: m["ok"] for p, m in META.items() if m.get("ok")},
+            "health": vars(HEALTH).copy(),
         }
     try:
         tmp = STATE_FILE + ".tmp"
@@ -437,6 +550,7 @@ def save_data():
 
 def load_data():
     try:
+        written = os.path.getmtime(STATE_FILE)
         with open(STATE_FILE, encoding="utf-8") as f:
             blob = json.load(f)
     except (OSError, json.JSONDecodeError):
@@ -457,10 +571,15 @@ def load_data():
                     "product_id": str(item.get("product_id") or sku),
                     "price": item["price"],
                     "in_stock": bool(item.get("in_stock", True)),
+                    "mrp": item.get("mrp", 0), "label": item.get("label", ""), "special": item.get("special", 0),
                 }
         STATE[str(pin)] = normalized
     for p, a in blob.get("addr", {}).items():
-        META[p] = {"addr": a, "ok": None, "error": ""}
+        META[p] = {"addr": a, "ok": blob.get("checked", {}).get(p), "error": ""}
+    # Files from before this version have no times: the last write is the latest a check can have worked.
+    saved = blob.get("health") or {"last_ok": written}
+    for key in vars(HEALTH):
+        setattr(HEALTH, key, saved.get(key, getattr(HEALTH, key)))
     # Restore only valid six-digit PINs. Older data files have no subscriptions;
     # they remain compatible and simply start with no active chats.
     saved_subs = blob.get("subs", {})
@@ -539,13 +658,15 @@ def compare(old, current):
         name = esc(short(cur["name"]))
         sku_text = f"SKU <code>{esc(sku)}</code>"
         price_text = inr(cur["price"])
+        details = price_details(cur)
+        details = "\n" + details if details else ""
         stock_text = "✅ In stock" if cur.get("in_stock") else "❌ Out of stock"
         item_link = item_link_line(cur)
 
         if prev is None:
             if cur.get("in_stock"):
                 lines.append(f"🆕 <b>New SKU in stock:</b> {name} — {price_text} · {sku_text} · "
-                             f"{stock_text} · {item_link}")
+                             f"{stock_text} · {item_link}{details}")
         else:
             before = prev.get("price")
             if isinstance(before, int) and cur["price"] != before:
@@ -554,13 +675,16 @@ def compare(old, current):
                 lines.append(f"{'🔺' if diff > 0 else '🔻'} <b>Price change:</b> {name} · {sku_text}\n"
                              f"      {inr(before)} → {inr(cur['price'])}   "
                              f"<b>{'+' if diff > 0 else '-'}{inr(abs(diff))}</b> ({pct:+.1f}%) · "
-                             f"{stock_text} · {item_link}")
+                             f"{stock_text} · {item_link}{details}")
+            elif cur.get("special") and cur["special"] != prev.get("special"):
+                lines.append(f"🔻 <b>Sale price:</b> {name} · {sku_text} · {stock_text} · {item_link}{details}")
             if not prev.get("in_stock", False) and cur.get("in_stock"):
-                lines.append(f"✅ <b>Back in stock:</b> {name} — {price_text} · {sku_text} · {item_link}")
+                lines.append(f"✅ <b>Back in stock:</b> {name} — {price_text} · {sku_text} · {item_link}{details}")
         latest[sku] = {
             "name": cur["name"], "sku": sku,
             "product_id": cur.get("product_id") or sku,
             "price": cur["price"], "in_stock": bool(cur.get("in_stock")),
+            "mrp": cur.get("mrp", 0), "label": cur.get("label", ""), "special": cur.get("special", 0),
         }
     old.clear()
     old.update(latest)
@@ -581,9 +705,25 @@ def pin_report(pin):
     lines = [
         f"{'✅' if item.get('in_stock') else '❌'} <b>{esc(short(item['name']))}</b> — {inr(item['price'])} · "
         f"SKU <code>{esc(sku)}</code> · {item_link_line(item)}"
+        + ("\n" + price_details(item) if price_details(item) else "")
         for sku, item in rows
     ]
-    return pin_title(pin) + f" · {len(items)} matching SKU(s)\n" + "\n".join(lines) + "\n" + link_line()
+    tail = [x for x in (coupon_line(), checked_line(pin), link_line()) if x]
+    head = pin_title(pin) + f" · {len(items)} matching SKU(s)\n"
+    while len(lines) > 1 and len(head + "\n".join(lines + tail)) > 3700:  # Telegram's limit is 4096
+        lines.pop()
+    if len(lines) < len(items):
+        lines.append(f"… and {len(items) - len(lines)} more")
+    return head + "\n".join(lines + tail)
+
+
+def checked_line(pin):
+    ok = META.get(pin, {}).get("ok")
+    if ok:
+        return "🕒 Checked " + datetime.fromtimestamp(ok, IST).strftime("%d %b, %I:%M %p IST")
+    if HEALTH.last_ok:
+        return "🕒 Old price, last checked on or before " + datetime.fromtimestamp(HEALTH.last_ok, IST).strftime("%d %b")
+    return ""
 
 
 def pin_result_keyboard(pin):
@@ -630,6 +770,8 @@ def process_pin(pin):
     """Check one PIN; send a full first result, then only price, new-stock, or restock changes."""
     sess = SESS.get(pin) or SESS.setdefault(pin, City(pin))
     try:
+        if HEALTH.paused():
+            raise Blocked("paused after Swiggy refused")
         # Do not immediately repeat a request Instamart has already rate-limited.
         # The tracked PIN will be retried on the next paced round.
         doc = sess.search()
@@ -645,6 +787,9 @@ def process_pin(pin):
         return []
     except Exception as e:  # noqa: BLE001
         sess.reset()  # start this pincode from scratch next time
+        if isinstance(e, Blocked):
+            HEALTH.refused(str(e))
+            save_data()
         msg = str(e) if isinstance(e, Blocked) else f"{type(e).__name__}: {e}"
         META.setdefault(pin, {})["error"] = msg
         log(f"{pin}: failed ({msg})")
@@ -657,6 +802,7 @@ def process_pin(pin):
                  "I’ll retry automatically and send the results when it responds.")
         return []
     current = parse_items(doc)
+    HEALTH.worked()
     with LOCK:
         META[pin] = {"addr": sess.address, "ok": time.time(), "error": ""}
         first = pin not in STATE
@@ -675,7 +821,10 @@ def process_pin(pin):
 
 def run_round():
     alerts = {}
+    load_offers()
     for pin in watched():
+        if HEALTH.paused():
+            break
         while not QUEUE.empty():  # new pincodes asked for by users go first
             lookup_now(QUEUE.get())
         lines = process_pin(pin)
@@ -694,6 +843,31 @@ def run_round():
         if blocks:
             send_blocks(chat, f"💰 <b>Kalyan gold coin update</b> · {stamp()}", blocks)
     LAST["round"] = time.time()
+    outage_notice(subs)
+
+
+def ist_hour():
+    return datetime.now(IST).hour
+
+
+def outage_notice(subs):
+    """One message when Swiggy has blocked us for hours, one when checks work again."""
+    if not 9 <= ist_hour() < 22:  # never at night: the next daytime round sends it
+        return
+    if not HEALTH.told and HEALTH.paused() and time.time() - HEALTH.last_ok > OUTAGE_NOTICE:
+        HEALTH.told = True
+        since = ("since " + datetime.fromtimestamp(HEALTH.last_ok, IST).strftime("%d %b, %I:%M %p IST")
+                 if HEALTH.last_ok else "right now")
+        text = (f"⚠️ Swiggy is not letting me check prices {since}, so I can't send price or stock alerts. "
+                "I'll keep trying a few times a day and tell you when it works again.")
+    elif HEALTH.told and not HEALTH.pause:  # pause is 0 only after a check worked
+        HEALTH.told = False
+        text = "✅ Swiggy checks are working again. Alerts are back on."
+    else:
+        return
+    save_data()
+    for chat in subs:
+        send(chat, text)
 
 
 def lookup_now(pin):
@@ -709,13 +883,13 @@ def tracker_loop():
                 lookup_now(QUEUE.get(timeout=2))
                 # A priority lookup should not be followed by an accidental
                 # second full round immediately after startup/idle.
-                next_round = max(next_round, time.time() + INTERVAL * PACER.scale * random.uniform(0.95, 1.05))
+                next_round = max(next_round, time.time() + INTERVAL * min(PACER.scale, 4) * random.uniform(0.95, 1.05))
                 continue
             except queue.Empty:
                 pass
             if time.time() >= next_round:
                 run_round()
-                next_round = time.time() + INTERVAL * PACER.scale * random.uniform(0.95, 1.05)
+                next_round = time.time() + INTERVAL * min(PACER.scale, 4) * random.uniform(0.95, 1.05)
         except Exception as e:  # noqa: BLE001
             log(f"Tracker loop error ({type(e).__name__}: {e}). Continuing.")
             time.sleep(10)
@@ -916,8 +1090,9 @@ def handle(msg):
         send(cid, "📊 <b>Status</b>\n"
              f"Chats: {len(SUBS)} · pincodes watched: {len(pins_all)}/{MAX_TOTAL}\n"
              f"Last round: {ago(LAST['round']) if LAST['round'] else 'not yet'}\n"
-             f"Speed: a round every {INTERVAL * PACER.scale:.0f}s" + (" (slowed by Instamart rate limit)" if PACER.scale > 1.05 else "")
-             + ("\n⚠️ " + esc("; ".join(errs[:5])) if errs else ""))
+             f"Speed: a round every {INTERVAL * min(PACER.scale, 4):.0f}s" + (" (slowed by Instamart rate limit)" if PACER.scale > 1.05 else "")
+             + ("\n⚠️ " + esc("; ".join(errs[:5])) if errs else "")
+             + (f"\n⛔ Swiggy refused, next try in {max(0, HEALTH.until - time.time()) / 3600:.1f} h" if HEALTH.paused() else ""))
     elif cmd:
         send(cid, HELP)
 
@@ -960,6 +1135,7 @@ def main():
         if not pins:
             sys.exit("Usage: python swiggy_kalyan_tracker.py --pin PIN [PIN ...]")
         SUBS["test"] = pins
+        load_offers()
         for pin in pins:
             process_pin(pin)
         return
